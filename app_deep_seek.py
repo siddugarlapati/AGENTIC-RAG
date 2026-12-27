@@ -1,13 +1,7 @@
 import streamlit as st
-import os
-import tempfile
-import gc
-import base64
-import time
+from src.agentic_rag.session_safety import (pdf_identity, synchronize_document, validate_query, build_index)
 
 from crewai import Agent, Crew, Process, Task, LLM
-from crewai_tools import SerperDevTool
-from src.agentic_rag.tools.custom_tool import DocumentSearchTool
 
 @st.cache_resource
 def load_llm():
@@ -20,24 +14,26 @@ def load_llm():
 # ===========================
 #   Define Agents & Tasks
 # ===========================
-def create_agents_and_tasks(pdf_tool):
+def create_agents_and_tasks(pdf_tool, allow_web=False):
     """Creates a Crew with the given PDF tool (if any) and a web search tool."""
-    web_search_tool = SerperDevTool()
+    web_search_tool = None
+    if allow_web:
+        from crewai_tools import SerperDevTool
+        web_search_tool = SerperDevTool()
 
     retriever_agent = Agent(
         role="Retrieve relevant information to answer the user query: {query}",
         goal=(
             "Retrieve the most relevant information from the available sources "
             "for the user query: {query}. Always try to use the PDF search tool first. "
-            "If you are not able to retrieve the information from the PDF search tool, "
-            "then try to use the web search tool."
+            "Only if a web search tool is available and authorized, try web search."
         ),
         backstory=(
             "You're a meticulous analyst with a keen eye for detail. "
             "You're known for your ability to understand user queries: {query} "
             "and retrieve knowledge from the most suitable knowledge base."
         ),
-        verbose=True,
+        verbose=False,
         tools=[t for t in [pdf_tool, web_search_tool] if t],
         llm=load_llm()
     )
@@ -54,7 +50,7 @@ def create_agents_and_tasks(pdf_tool):
             "You're a skilled communicator with a knack for turning "
             "complex information into clear and concise responses."
         ),
-        verbose=True,
+        verbose=False,
         llm=load_llm()
     )
 
@@ -85,117 +81,77 @@ def create_agents_and_tasks(pdf_tool):
         agents=[retriever_agent, response_synthesizer_agent],
         tasks=[retrieval_task, response_task],
         process=Process.sequential,  # or Process.hierarchical
-        verbose=True
+        verbose=False
     )
     return crew
 
-# ===========================
-#   Streamlit Setup
-# ===========================
-if "messages" not in st.session_state:
-    st.session_state.messages = []  # Chat history
+# Local startup does not upload a document or call a provider.
+st.title("Agentic RAG with DeepSeek-R1")
+st.caption("Experimental document Q&A. GroundX indexing sends the PDF to an external provider; optional Serper search sends search queries externally. Do not use private or sensitive documents.")
 
-if "pdf_tool" not in st.session_state:
-    st.session_state.pdf_tool = None  # Store the DocumentSearchTool
+state = st.session_state
+for key, value in {"messages": [], "pdf_tool": None, "pdf_identity": None, "crew": None, "allow_web": False}.items():
+    if key not in state:
+        state[key] = value
 
-if "crew" not in st.session_state:
-    st.session_state.crew = None      # Store the Crew object
-
-def reset_chat():
-    st.session_state.messages = []
-    gc.collect()
-
-def display_pdf(file_bytes: bytes, file_name: str):
-    """Displays the uploaded PDF in an iframe."""
-    base64_pdf = base64.b64encode(file_bytes).decode("utf-8")
-    pdf_display = f"""
-    <iframe 
-        src="data:application/pdf;base64,{base64_pdf}" 
-        width="100%" 
-        height="600px" 
-        type="application/pdf"
-    >
-    </iframe>
-    """
-    st.markdown(f"### Preview of {file_name}")
-    st.markdown(pdf_display, unsafe_allow_html=True)
-
-# ===========================
-#   Sidebar
-# ===========================
 with st.sidebar:
-    st.header("Add Your PDF Document")
-    uploaded_file = st.file_uploader("Choose a PDF file", type=["pdf"])
+    upload = st.file_uploader("Choose a PDF (10 MiB maximum)", type=["pdf"])
+    consent = st.checkbox("I authorize GroundX to receive and retain this non-sensitive document")
+    allow_web = st.checkbox("I authorize optional external Serper search queries")
+    data, identity = None, None
+    if upload is not None:
+        try:
+            data = upload.getvalue()
+            identity = pdf_identity(data)
+        except ValueError as exc:
+            st.warning(str(exc))
+            data = None
+    synchronize_document(state, identity, consent)
+    if state["allow_web"] != allow_web:
+        state["crew"] = None
+        state["messages"] = []
+        state["allow_web"] = allow_web
+    if st.button("Index document", disabled=not (data and consent)):
+        state["crew"] = None
+        state["pdf_tool"] = None
+        state["messages"] = []
+        try:
+            from src.agentic_rag.tools.custom_tool import DocumentSearchTool
+            with st.spinner("Submitting PDF for indexing..."):
+                state["pdf_tool"] = build_index(data, consent, DocumentSearchTool)
+            st.success("Submitted for indexing. The provider may still be processing it.")
+        except Exception:
+            st.error("Index submission failed. Check local configuration and provider status.")
+    if st.button("Clear conversation"):
+        state["messages"] = []
+        state["crew"] = None
 
-    if uploaded_file is not None:
-        # If there's a new file and we haven't set pdf_tool yet...
-        if st.session_state.pdf_tool is None:
-            with tempfile.TemporaryDirectory() as temp_dir:
-                temp_file_path = os.path.join(temp_dir, uploaded_file.name)
-                with open(temp_file_path, "wb") as f:
-                    f.write(uploaded_file.getvalue())
-
-                with st.spinner("Indexing PDF... Please wait..."):
-                    # st.session_state.pdf_tool = DocumentSearchTool(file_path="/Users/akshay/Eigen/ai-engineering-hub/agentic_rag_deepseek/knowledge/dspy.pdf")
-                    st.session_state.pdf_tool = DocumentSearchTool(file_path=temp_file_path)
-                    # Test search
-                    # result = st.session_state.pdf_tool._run("What is the purpose of DSpy?")
-                    # st.info("Initial Test Search Results:", icon="🔍")
-                    # st.write(result)
-            
-            st.success("PDF indexed! Ready to chat.")
-
-        # Optionally display the PDF in the sidebar
-        display_pdf(uploaded_file.getvalue(), uploaded_file.name)
-
-    st.button("Clear Chat", on_click=reset_chat)
-
-# ===========================
-#   Main Chat Interface
-# ===========================
-st.markdown("""
-    # Agentic RAG over complex real-world documents powered by <img src="data:image/png;base64,{}" width="220" style="vertical-align: -12px;">
-""".format(base64.b64encode(open("assets/groundx.png", "rb").read()).decode()), unsafe_allow_html=True)
-
-# Render existing conversation
-for message in st.session_state.messages:
+for message in state["messages"]:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
-# Chat input
-prompt = st.chat_input("Ask a question about your PDF...")
+if not consent or state["pdf_tool"] is None:
+    st.info("Select and explicitly index a non-sensitive PDF to chat.")
+    st.stop()
 
+prompt = st.chat_input("Ask a question about your indexed PDF")
 if prompt:
-    # 1. Show user message immediately
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    try:
+        prompt = validate_query(prompt)
+    except ValueError as exc:
+        st.warning(str(exc))
+        st.stop()
+    state["messages"].append({"role": "user", "content": prompt})
     with st.chat_message("user"):
-        st.markdown(prompt)
-
-    # 2. Build or reuse the Crew (only once after PDF is loaded)
-    if st.session_state.crew is None:
-        st.session_state.crew = create_agents_and_tasks(st.session_state.pdf_tool)
-
-    # 3. Get the response
+        st.write(prompt)
     with st.chat_message("assistant"):
-        message_placeholder = st.empty()
-        full_response = ""
-        
-        # Get the complete response first
-        with st.spinner("Thinking..."):
-            inputs = {"query": prompt}
-            result = st.session_state.crew.kickoff(inputs=inputs).raw
-        
-        # Split by lines first to preserve code blocks and other markdown
-        lines = result.split('\n')
-        for i, line in enumerate(lines):
-            full_response += line
-            if i < len(lines) - 1:  # Don't add newline to the last line
-                full_response += '\n'
-            message_placeholder.markdown(full_response + "▌")
-            time.sleep(0.15)  # Adjust the speed as needed
-        
-        # Show the final response without the cursor
-        message_placeholder.markdown(full_response)
-
-    # 4. Save assistant's message to session
-    st.session_state.messages.append({"role": "assistant", "content": result})
+        try:
+            if state["crew"] is None:
+                state["crew"] = create_agents_and_tasks(state["pdf_tool"], allow_web)
+            with st.spinner("Retrieving evidence..."):
+                result = state["crew"].kickoff(inputs={"query": prompt}).raw
+            st.markdown(result)
+            state["messages"].append({"role": "assistant", "content": result})
+        except Exception:
+            state["crew"] = None
+            st.error("Retrieval or generation failed. Check provider and local model availability.")
